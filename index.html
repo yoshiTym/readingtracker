@@ -30,7 +30,8 @@
       --text-muted: #64748b;
       --border: #cbd5e1;
       --primary: #2563eb;
-      --highlight-color: rgba(255, 235, 59, 0.32);
+      --danger: #dc2626;
+      --highlight-color: rgba(255, 235, 59, 0.30);
       --mask-color: rgba(15, 23, 42, 0.55);
     }
 
@@ -177,6 +178,12 @@
       border-color: var(--primary);
     }
 
+    .tool-btn.speaking {
+      background: var(--danger);
+      color: #fff;
+      border-color: var(--danger);
+    }
+
     .tool-btn:disabled {
       opacity: 0.4;
       cursor: default;
@@ -241,11 +248,36 @@
       display: block;
     }
 
-    /* ハイライト＆グレー幕オーバーレイ */
+    /* PDF.js テキストレイヤー（透明な文字層：iOS「タッチで読み上げ」用） */
+    #text-layer {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      line-height: 1.0;
+      pointer-events: none; /* 通常時はピンチ・パンを優先 */
+      z-index: 2;
+    }
+
+    #text-layer.speech-active {
+      pointer-events: auto; /* 読上モード時のみテキストへの直接タッチを許可 */
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    #text-layer span {
+      position: absolute;
+      color: transparent;
+      white-space: pre;
+      transform-origin: 0% 0%;
+      cursor: text;
+    }
+
+    /* ハイライト＆グレー幕オーバーレイ（タッチを貫通させる） */
     #overlay {
       position: absolute;
       inset: 0;
       pointer-events: none;
+      z-index: 3;
     }
 
     .mask-part {
@@ -313,7 +345,12 @@
       <div class="tool-group">
         <button class="tool-btn active" id="mode-line" type="button">行</button>
         <button class="tool-btn" id="mode-box" type="button">図・範囲</button>
+        <button class="tool-btn" id="mode-speech" type="button" title="iPadOS「タッチで読み上げ」用">タッチ読上</button>
         <button class="tool-btn" id="clear-btn" type="button">解除</button>
+      </div>
+
+      <div class="tool-group">
+        <button class="tool-btn" id="speak-line-btn" type="button" title="現在のハイライト行を読み上げる">▶ 読上</button>
       </div>
 
       <div class="tool-group">
@@ -339,6 +376,7 @@
     <div id="viewport">
       <div id="stage">
         <canvas id="pdf-canvas"></canvas>
+        <div id="text-layer"></div>
         <div id="overlay">
           <div class="mask-part" id="mask-top"></div>
           <div class="mask-part" id="mask-bottom"></div>
@@ -351,7 +389,7 @@
     </div>
 
     <div id="status-bar">
-      タップで行・図をハイライト ｜ 2本指ピンチで無段階ズーム ｜ 横書き: ↑↓ / 縦書き: ←→ / Space で行移動
+      タップで行・図をハイライト ｜ 「▶ 読上」で選択行を音声再生 ｜ 「タッチ読上」でiPadOSの読み上げコントローラ対応 ｜ 横:↑↓ / 縦:←→ / Space
     </div>
   </div>
 
@@ -361,15 +399,15 @@
       pageNum: 1,
       pageWidth: 0,
       pageHeight: 0,
-      renderScale: 2, // 高解像度レンダリング倍率
+      renderScale: 2,
       scale: 1,
       minScale: 0.25,
       maxScale: 5,
       tx: 0,
       ty: 0,
-      mode: 'line', // 'line' | 'box'
+      mode: 'line', // 'line' | 'box' | 'speech'
       direction: 'horizontal', // 'horizontal' | 'vertical'
-      lines: [], // {x, y, w, h} (canvas CSS座標)
+      lines: [], // {x, y, w, h, text}
       images: [], // {x, y, w, h}
       activeLineIndex: -1,
       activeRect: null, // {x, y, w, h}
@@ -384,6 +422,7 @@
     const stage = document.getElementById('stage');
     const canvas = document.getElementById('pdf-canvas');
     const ctx = canvas.getContext('2d');
+    const textLayerDiv = document.getElementById('text-layer');
 
     const maskTop = document.getElementById('mask-top');
     const maskBottom = document.getElementById('mask-bottom');
@@ -394,6 +433,64 @@
 
     const pageInfo = document.getElementById('page-info');
     const zoomInfo = document.getElementById('zoom-info');
+    const speakLineBtn = document.getElementById('speak-line-btn');
+
+    // --- 音声読み上げ（Web Speech API） ---
+    function stopSpeaking() {
+      if ('speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+      speakLineBtn.textContent = '▶ 読上';
+      speakLineBtn.classList.remove('speaking');
+    }
+
+    function speakCurrentLine() {
+      if (!('speechSynthesis' in window)) {
+        alert('このブラウザは音声読み上げに対応していません。');
+        return;
+      }
+
+      if (window.speechSynthesis.speaking) {
+        stopSpeaking();
+        return;
+      }
+
+      if (state.lines.length === 0) {
+        alert('このページから読み上げ可能なテキストが見つかりませんでした。');
+        return;
+      }
+
+      if (state.activeLineIndex === -1) {
+        state.activeLineIndex = 0;
+        state.activeRect = { ...state.lines[0] };
+        updateOverlay();
+        ensureRectVisible(state.activeRect);
+      }
+
+      const line = state.lines[state.activeLineIndex];
+      const text = (line && line.text ? line.text : '').trim();
+      if (!text) return;
+
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = 'ja-JP';
+      utter.rate = 0.95;
+
+      const voices = window.speechSynthesis.getVoices();
+      const jaVoice = voices.find(v => v.lang && v.lang.startsWith('ja'));
+      if (jaVoice) utter.voice = jaVoice;
+
+      utter.onstart = () => {
+        speakLineBtn.textContent = '■ 停止';
+        speakLineBtn.classList.add('speaking');
+      };
+      utter.onend = () => stopSpeaking();
+      utter.onerror = () => stopSpeaking();
+
+      window.speechSynthesis.cancel();
+      window.speechSynthesis.speak(utter);
+    }
+
+    speakLineBtn.addEventListener('click', speakCurrentLine);
 
     // --- ファイル読み込み ---
     document.getElementById('open-btn').addEventListener('click', () => fileInput.click());
@@ -417,6 +514,7 @@
     });
 
     async function loadPDF(file) {
+      stopSpeaking();
       const arrayBuffer = await file.arrayBuffer();
       state.pdfDoc = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
       state.pageNum = 1;
@@ -425,8 +523,9 @@
       await renderPage(state.pageNum, true);
     }
 
-    // --- ページ描画 & テキスト行・画像領域の抽出 ---
+    // --- ページ描画 & テキスト行・画像・テキストレイヤー生成 ---
     async function renderPage(num, resetFit = false) {
+      stopSpeaking();
       const page = await state.pdfDoc.getPage(num);
       const baseViewport = page.getViewport({ scale: 1 });
       const drawViewport = page.getViewport({ scale: state.renderScale });
@@ -453,8 +552,20 @@
 
       await extractLines(page, baseViewport);
       await extractImages(page, baseViewport);
+      await renderTextLayer(page, baseViewport);
 
       if (resetFit) fitToWidth();
+    }
+
+    async function renderTextLayer(page, vp) {
+      textLayerDiv.innerHTML = '';
+      const textContent = await page.getTextContent();
+      await pdfjsLib.renderTextLayer({
+        textContentSource: textContent,
+        container: textLayerDiv,
+        viewport: vp,
+        textDivs: []
+      }).promise;
     }
 
     async function extractLines(page, vp) {
@@ -467,7 +578,7 @@
         const height = fontHeight;
         const x = tx[4];
         const y = tx[5] - height;
-        return { x, y, w: width, h: height };
+        return { x, y, w: width, h: height, str: it.str };
       });
 
       if (boxes.length === 0) {
@@ -484,40 +595,45 @@
           const cy = b.y + b.h / 2;
           let target = lines.find(l => Math.abs((l.y + l.h / 2) - cy) < Math.max(l.h, b.h) * 0.6);
           if (target) {
+            target.items.push(b);
             const x1 = Math.min(target.x, b.x);
             const y1 = Math.min(target.y, b.y);
             const x2 = Math.max(target.x + target.w, b.x + b.w);
             const y2 = Math.max(target.y + target.h, b.y + b.h);
             target.x = x1; target.y = y1; target.w = x2 - x1; target.h = y2 - y1;
           } else {
-            lines.push({ ...b });
+            lines.push({ x: b.x, y: b.y, w: b.w, h: b.h, items: [b] });
           }
         }
         lines.sort((a, b) => a.y - b.y);
+        lines.forEach(l => l.items.sort((a, b) => a.x - b.x));
       } else {
-        // 縦書き: 右から左へ
+        // 縦書き: 右から左へ、同じ行内は上から下へ
         boxes.sort((a, b) => (b.x + b.w / 2) - (a.x + a.w / 2) || a.y - b.y);
         for (const b of boxes) {
           const cx = b.x + b.w / 2;
           let target = lines.find(l => Math.abs((l.x + l.w / 2) - cx) < Math.max(l.w, b.w) * 0.6);
           if (target) {
+            target.items.push(b);
             const x1 = Math.min(target.x, b.x);
             const y1 = Math.min(target.y, b.y);
             const x2 = Math.max(target.x + target.w, b.x + b.w);
             const y2 = Math.max(target.y + target.h, b.y + b.h);
             target.x = x1; target.y = y1; target.w = x2 - x1; target.h = y2 - y1;
           } else {
-            lines.push({ ...b });
+            lines.push({ x: b.x, y: b.y, w: b.w, h: b.h, items: [b] });
           }
         }
         lines.sort((a, b) => (b.x + b.w / 2) - (a.x + a.w / 2));
+        lines.forEach(l => l.items.sort((a, b) => a.y - b.y));
       }
 
       state.lines = lines.map(l => ({
         x: Math.max(0, l.x - pad),
         y: Math.max(0, l.y - pad),
         w: Math.min(state.pageWidth, l.w + pad * 2),
-        h: Math.min(state.pageHeight, l.h + pad * 2)
+        h: Math.min(state.pageHeight, l.h + pad * 2),
+        text: l.items.map(it => it.str).join('')
       }));
     }
 
@@ -668,7 +784,8 @@
       const { x, y } = screenToPage(clientX, clientY);
       if (x < 0 || y < 0 || x > state.pageWidth || y > state.pageHeight) return;
 
-      // 画像（図）の自動検出タップ判定
+      stopSpeaking();
+
       const hitImg = state.images.find(img => x >= img.x && x <= img.x + img.w && y >= img.y && y <= img.y + img.h);
       if (hitImg) {
         state.activeLineIndex = -1;
@@ -677,7 +794,6 @@
         return;
       }
 
-      // 行のタップ判定
       if (state.lines.length > 0) {
         let bestIdx = -1;
         let bestDist = Infinity;
@@ -703,7 +819,6 @@
         }
       }
 
-      // スキャンPDFなどのフォールバック（手動帯）
       state.activeLineIndex = -1;
       if (state.direction === 'horizontal') {
         const bandH = 34;
@@ -715,7 +830,7 @@
       updateOverlay();
     }
 
-    // --- ポインター操作（ピンチズーム・パン・タップ・範囲ドラッグ） ---
+    // --- ポインター操作 ---
     const pointers = new Map();
     let isTapCandidate = false;
     let tapStart = { x: 0, y: 0 };
@@ -723,6 +838,7 @@
     let drawStart = null;
 
     viewport.addEventListener('pointerdown', (e) => {
+      if (state.mode === 'speech') return; // タッチ読上モード中はテキストレイヤーへ譲る
       viewport.setPointerCapture(e.pointerId);
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
@@ -749,7 +865,7 @@
     });
 
     viewport.addEventListener('pointermove', (e) => {
-      if (!pointers.has(e.pointerId)) return;
+      if (state.mode === 'speech' || !pointers.has(e.pointerId)) return;
       const prev = pointers.get(e.pointerId);
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
@@ -788,6 +904,7 @@
     });
 
     viewport.addEventListener('pointerup', (e) => {
+      if (state.mode === 'speech') return;
       if (pointers.size === 1 && state.mode === 'box' && drawStart) {
         const cur = screenToPage(e.clientX, e.clientY);
         const x = Math.max(0, Math.min(drawStart.x, cur.x));
@@ -797,6 +914,7 @@
         drawPreview.style.display = 'none';
         drawStart = null;
         if (w > 12 && h > 12) {
+          stopSpeaking();
           state.activeLineIndex = -1;
           state.activeRect = { x, y, w, h };
           updateOverlay();
@@ -818,7 +936,6 @@
       drawPreview.style.display = 'none';
     });
 
-    // PCでのCtrl+ホイール拡大縮小
     viewport.addEventListener('wheel', (e) => {
       e.preventDefault();
       const rect = viewport.getBoundingClientRect();
@@ -836,6 +953,7 @@
     window.addEventListener('keydown', (e) => {
       if (!state.pdfDoc) return;
       const moveLine = (delta) => {
+        stopSpeaking();
         if (state.lines.length === 0) {
           if (!state.activeRect) return;
           if (state.direction === 'horizontal') {
@@ -879,20 +997,23 @@
 
     const modeLineBtn = document.getElementById('mode-line');
     const modeBoxBtn = document.getElementById('mode-box');
-    modeLineBtn.addEventListener('click', () => {
-      state.mode = 'line';
-      modeLineBtn.classList.add('active');
-      modeBoxBtn.classList.remove('active');
-      viewport.classList.remove('mode-box');
-    });
-    modeBoxBtn.addEventListener('click', () => {
-      state.mode = 'box';
-      modeBoxBtn.classList.add('active');
-      modeLineBtn.classList.remove('active');
-      viewport.classList.add('mode-box');
-    });
+    const modeSpeechBtn = document.getElementById('mode-speech');
+
+    function setMode(mode) {
+      state.mode = mode;
+      modeLineBtn.classList.toggle('active', mode === 'line');
+      modeBoxBtn.classList.toggle('active', mode === 'box');
+      modeSpeechBtn.classList.toggle('active', mode === 'speech');
+      viewport.classList.toggle('mode-box', mode === 'box');
+      textLayerDiv.classList.toggle('speech-active', mode === 'speech');
+    }
+
+    modeLineBtn.addEventListener('click', () => setMode('line'));
+    modeBoxBtn.addEventListener('click', () => setMode('box'));
+    modeSpeechBtn.addEventListener('click', () => setMode('speech'));
 
     document.getElementById('clear-btn').addEventListener('click', () => {
+      stopSpeaking();
       state.activeRect = null;
       state.activeLineIndex = -1;
       updateOverlay();
@@ -901,6 +1022,7 @@
     const dirHBtn = document.getElementById('dir-horizontal');
     const dirVBtn = document.getElementById('dir-vertical');
     dirHBtn.addEventListener('click', async () => {
+      stopSpeaking();
       state.direction = 'horizontal';
       dirHBtn.classList.add('active');
       dirVBtn.classList.remove('active');
@@ -910,6 +1032,7 @@
       }
     });
     dirVBtn.addEventListener('click', async () => {
+      stopSpeaking();
       state.direction = 'vertical';
       dirVBtn.classList.add('active');
       dirHBtn.classList.remove('active');
