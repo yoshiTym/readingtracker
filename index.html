@@ -254,12 +254,12 @@
       inset: 0;
       overflow: hidden;
       line-height: 1.0;
-      pointer-events: none; /* 通常時はピンチ・パンを優先 */
+      pointer-events: none;
       z-index: 2;
     }
 
     #text-layer.speech-active {
-      pointer-events: auto; /* 読上モード時のみテキストへの直接タッチを許可 */
+      pointer-events: auto;
       user-select: text;
       -webkit-user-select: text;
     }
@@ -350,7 +350,7 @@
       </div>
 
       <div class="tool-group">
-        <button class="tool-btn" id="speak-line-btn" type="button" title="現在のハイライト行を読み上げる">▶ 読上</button>
+        <button class="tool-btn" id="speak-line-btn" type="button" title="ハイライト範囲内のテキストを読み上げる">▶ 読上</button>
       </div>
 
       <div class="tool-group">
@@ -389,7 +389,7 @@
     </div>
 
     <div id="status-bar">
-      タップで行・図をハイライト ｜ 「▶ 読上」で選択行を音声再生 ｜ 「タッチ読上」でiPadOSの読み上げコントローラ対応 ｜ 横:↑↓ / 縦:←→ / Space
+      タップで行・図をハイライト ｜ 「図・範囲」ドラッグで複数行を選択 ｜ 「▶ 読上」でハイライト部分を音声再生 ｜ 横:↑↓ / 縦:←→ / Space
     </div>
   </div>
 
@@ -407,6 +407,7 @@
       ty: 0,
       mode: 'line', // 'line' | 'box' | 'speech'
       direction: 'horizontal', // 'horizontal' | 'vertical'
+      textItems: [], // {x, y, w, h, str} 全テキスト要素
       lines: [], // {x, y, w, h, text}
       images: [], // {x, y, w, h}
       activeLineIndex: -1,
@@ -435,6 +436,64 @@
     const zoomInfo = document.getElementById('zoom-info');
     const speakLineBtn = document.getElementById('speak-line-btn');
 
+    // --- テキストを横書き・縦書きの順で行にグループ化 ---
+    function groupItemsIntoLines(boxes, direction) {
+      const lines = [];
+      if (direction === 'horizontal') {
+        boxes.sort((a, b) => a.y - b.y || a.x - b.x);
+        for (const b of boxes) {
+          const cy = b.y + b.h / 2;
+          let target = lines.find(l => Math.abs((l.y + l.h / 2) - cy) < Math.max(l.h, b.h) * 0.6);
+          if (target) {
+            target.items.push(b);
+            const x1 = Math.min(target.x, b.x);
+            const y1 = Math.min(target.y, b.y);
+            const x2 = Math.max(target.x + target.w, b.x + b.w);
+            const y2 = Math.max(target.y + target.h, b.y + b.h);
+            target.x = x1; target.y = y1; target.w = x2 - x1; target.h = y2 - y1;
+          } else {
+            lines.push({ x: b.x, y: b.y, w: b.w, h: b.h, items: [b] });
+          }
+        }
+        lines.sort((a, b) => a.y - b.y);
+        lines.forEach(l => l.items.sort((a, b) => a.x - b.x));
+      } else {
+        // 縦書き: 右から左へ、同じ行内は上から下へ
+        boxes.sort((a, b) => (b.x + b.w / 2) - (a.x + a.w / 2) || a.y - b.y);
+        for (const b of boxes) {
+          const cx = b.x + b.w / 2;
+          let target = lines.find(l => Math.abs((l.x + l.w / 2) - cx) < Math.max(l.w, b.w) * 0.6);
+          if (target) {
+            target.items.push(b);
+            const x1 = Math.min(target.x, b.x);
+            const y1 = Math.min(target.y, b.y);
+            const x2 = Math.max(target.x + target.w, b.x + b.w);
+            const y2 = Math.max(target.y + target.h, b.y + b.h);
+            target.x = x1; target.y = y1; target.w = x2 - x1; target.h = y2 - y1;
+          } else {
+            lines.push({ x: b.x, y: b.y, w: b.w, h: b.h, items: [b] });
+          }
+        }
+        lines.sort((a, b) => (b.x + b.w / 2) - (a.x + a.w / 2));
+        lines.forEach(l => l.items.sort((a, b) => a.y - b.y));
+      }
+      return lines;
+    }
+
+    // --- 矩形範囲(rect)と重なるテキストを自然な読む順で抽出 ---
+    function getTextInRect(rect) {
+      if (!rect || state.textItems.length === 0) return '';
+      const matched = state.textItems.filter(it => {
+        // 中心点がハイライト矩形内にある要素を優先（少しの重なりズレを許容）
+        const cx = it.x + it.w / 2;
+        const cy = it.y + it.h / 2;
+        return cx >= rect.x && cx <= rect.x + rect.w && cy >= rect.y && cy <= rect.y + rect.h;
+      });
+      if (matched.length === 0) return '';
+      const grouped = groupItemsIntoLines(matched, state.direction);
+      return grouped.map(l => l.items.map(it => it.str).join('')).join(' ');
+    }
+
     // --- 音声読み上げ（Web Speech API） ---
     function stopSpeaking() {
       if ('speechSynthesis' in window) {
@@ -444,7 +503,7 @@
       speakLineBtn.classList.remove('speaking');
     }
 
-    function speakCurrentLine() {
+    function speakCurrentHighlight() {
       if (!('speechSynthesis' in window)) {
         alert('このブラウザは音声読み上げに対応していません。');
         return;
@@ -455,21 +514,34 @@
         return;
       }
 
-      if (state.lines.length === 0) {
+      if (state.textItems.length === 0) {
         alert('このページから読み上げ可能なテキストが見つかりませんでした。');
         return;
       }
 
-      if (state.activeLineIndex === -1) {
+      // 何もハイライトされていない場合は1行目を自動選択
+      if (!state.activeRect) {
+        if (state.lines.length === 0) return;
         state.activeLineIndex = 0;
         state.activeRect = { ...state.lines[0] };
         updateOverlay();
         ensureRectVisible(state.activeRect);
       }
 
-      const line = state.lines[state.activeLineIndex];
-      const text = (line && line.text ? line.text : '').trim();
-      if (!text) return;
+      // 行モードで特定の1行を選択している場合はその行のテキスト、
+      // 「図・範囲」のドラッグ選択やフォールバック帯などの場合は矩形内の全テキストを抽出
+      let text = '';
+      if (state.activeLineIndex >= 0 && state.lines[state.activeLineIndex]) {
+        text = state.lines[state.activeLineIndex].text;
+      } else {
+        text = getTextInRect(state.activeRect);
+      }
+
+      text = (text || '').trim();
+      if (!text) {
+        alert('ハイライト範囲内に読み上げ可能なテキストが見つかりませんでした。');
+        return;
+      }
 
       const utter = new SpeechSynthesisUtterance(text);
       utter.lang = 'ja-JP';
@@ -490,7 +562,7 @@
       window.speechSynthesis.speak(utter);
     }
 
-    speakLineBtn.addEventListener('click', speakCurrentLine);
+    speakLineBtn.addEventListener('click', speakCurrentHighlight);
 
     // --- ファイル読み込み ---
     document.getElementById('open-btn').addEventListener('click', () => fileInput.click());
@@ -581,52 +653,15 @@
         return { x, y, w: width, h: height, str: it.str };
       });
 
+      state.textItems = boxes;
+
       if (boxes.length === 0) {
         state.lines = [];
         return;
       }
 
       const pad = 4;
-      const lines = [];
-
-      if (state.direction === 'horizontal') {
-        boxes.sort((a, b) => a.y - b.y || a.x - b.x);
-        for (const b of boxes) {
-          const cy = b.y + b.h / 2;
-          let target = lines.find(l => Math.abs((l.y + l.h / 2) - cy) < Math.max(l.h, b.h) * 0.6);
-          if (target) {
-            target.items.push(b);
-            const x1 = Math.min(target.x, b.x);
-            const y1 = Math.min(target.y, b.y);
-            const x2 = Math.max(target.x + target.w, b.x + b.w);
-            const y2 = Math.max(target.y + target.h, b.y + b.h);
-            target.x = x1; target.y = y1; target.w = x2 - x1; target.h = y2 - y1;
-          } else {
-            lines.push({ x: b.x, y: b.y, w: b.w, h: b.h, items: [b] });
-          }
-        }
-        lines.sort((a, b) => a.y - b.y);
-        lines.forEach(l => l.items.sort((a, b) => a.x - b.x));
-      } else {
-        // 縦書き: 右から左へ、同じ行内は上から下へ
-        boxes.sort((a, b) => (b.x + b.w / 2) - (a.x + a.w / 2) || a.y - b.y);
-        for (const b of boxes) {
-          const cx = b.x + b.w / 2;
-          let target = lines.find(l => Math.abs((l.x + l.w / 2) - cx) < Math.max(l.w, b.w) * 0.6);
-          if (target) {
-            target.items.push(b);
-            const x1 = Math.min(target.x, b.x);
-            const y1 = Math.min(target.y, b.y);
-            const x2 = Math.max(target.x + target.w, b.x + b.w);
-            const y2 = Math.max(target.y + target.h, b.y + b.h);
-            target.x = x1; target.y = y1; target.w = x2 - x1; target.h = y2 - y1;
-          } else {
-            lines.push({ x: b.x, y: b.y, w: b.w, h: b.h, items: [b] });
-          }
-        }
-        lines.sort((a, b) => (b.x + b.w / 2) - (a.x + a.w / 2));
-        lines.forEach(l => l.items.sort((a, b) => a.y - b.y));
-      }
+      const lines = groupItemsIntoLines([...boxes], state.direction);
 
       state.lines = lines.map(l => ({
         x: Math.max(0, l.x - pad),
@@ -838,7 +873,7 @@
     let drawStart = null;
 
     viewport.addEventListener('pointerdown', (e) => {
-      if (state.mode === 'speech') return; // タッチ読上モード中はテキストレイヤーへ譲る
+      if (state.mode === 'speech') return;
       viewport.setPointerCapture(e.pointerId);
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
