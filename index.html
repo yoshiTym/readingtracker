@@ -389,7 +389,7 @@
     </div>
 
     <div id="status-bar">
-      タップで行・図をハイライト ｜ 「図・範囲」ドラッグで複数行を選択 ｜ 「▶ 読上」でハイライト部分を音声再生 ｜ 横:↑↓ / 縦:←→ / Space
+      Spaceキーで1行移動＋自動読み上げ ｜ 図をタップすると周囲のみグレー幕 ｜ 「図・範囲」ドラッグで複数行ハイライト
     </div>
   </div>
 
@@ -412,6 +412,7 @@
       images: [], // {x, y, w, h}
       activeLineIndex: -1,
       activeRect: null, // {x, y, w, h}
+      isImageMaskOnly: false, // 図の自動検出タップ時はtrue（色付きハイライトなし、周囲のグレー幕のみ）
       highlightColor: 'rgba(255, 235, 59, 0.30)'
     };
 
@@ -484,7 +485,6 @@
     function getTextInRect(rect) {
       if (!rect || state.textItems.length === 0) return '';
       const matched = state.textItems.filter(it => {
-        // 中心点がハイライト矩形内にある要素を優先（少しの重なりズレを許容）
         const cx = it.x + it.w / 2;
         const cy = it.y + it.h / 2;
         return cx >= rect.x && cx <= rect.x + rect.w && cy >= rect.y && cy <= rect.y + rect.h;
@@ -503,33 +503,32 @@
       speakLineBtn.classList.remove('speaking');
     }
 
-    function speakCurrentHighlight() {
+    function speakCurrentHighlight(forceStart = false) {
       if (!('speechSynthesis' in window)) {
-        alert('このブラウザは音声読み上げに対応していません。');
+        if (!forceStart) alert('このブラウザは音声読み上げに対応していません。');
         return;
       }
 
-      if (window.speechSynthesis.speaking) {
+      // ボタン押下時に読み上げ中なら停止、Spaceキー等のforceStart時は新しい行を読み上げる
+      if (!forceStart && window.speechSynthesis.speaking) {
         stopSpeaking();
         return;
       }
 
       if (state.textItems.length === 0) {
-        alert('このページから読み上げ可能なテキストが見つかりませんでした。');
+        if (!forceStart) alert('このページから読み上げ可能なテキストが見つかりませんでした。');
         return;
       }
 
-      // 何もハイライトされていない場合は1行目を自動選択
       if (!state.activeRect) {
         if (state.lines.length === 0) return;
         state.activeLineIndex = 0;
+        state.isImageMaskOnly = false;
         state.activeRect = { ...state.lines[0] };
         updateOverlay();
         ensureRectVisible(state.activeRect);
       }
 
-      // 行モードで特定の1行を選択している場合はその行のテキスト、
-      // 「図・範囲」のドラッグ選択やフォールバック帯などの場合は矩形内の全テキストを抽出
       let text = '';
       if (state.activeLineIndex >= 0 && state.lines[state.activeLineIndex]) {
         text = state.lines[state.activeLineIndex].text;
@@ -539,7 +538,7 @@
 
       text = (text || '').trim();
       if (!text) {
-        alert('ハイライト範囲内に読み上げ可能なテキストが見つかりませんでした。');
+        if (!forceStart) alert('ハイライト範囲内に読み上げ可能なテキストが見つかりませんでした。');
         return;
       }
 
@@ -562,7 +561,7 @@
       window.speechSynthesis.speak(utter);
     }
 
-    speakLineBtn.addEventListener('click', speakCurrentHighlight);
+    speakLineBtn.addEventListener('click', () => speakCurrentHighlight(false));
 
     // --- ファイル読み込み ---
     document.getElementById('open-btn').addEventListener('click', () => fileInput.click());
@@ -620,6 +619,7 @@
 
       state.activeRect = null;
       state.activeLineIndex = -1;
+      state.isImageMaskOnly = false;
       updateOverlay();
 
       await extractLines(page, baseViewport);
@@ -734,7 +734,6 @@
       maskBottom.style.display = 'block';
       maskLeft.style.display = 'block';
       maskRight.style.display = 'block';
-      highlightBox.style.display = 'block';
 
       maskTop.style.left = '0px';
       maskTop.style.top = '0px';
@@ -756,11 +755,17 @@
       maskRight.style.width = `${Math.max(0, W - (r.x + r.w))}px`;
       maskRight.style.height = `${r.h}px`;
 
-      highlightBox.style.left = `${r.x}px`;
-      highlightBox.style.top = `${r.y}px`;
-      highlightBox.style.width = `${r.w}px`;
-      highlightBox.style.height = `${r.h}px`;
-      highlightBox.style.background = state.highlightColor;
+      // 図の自動検出タップ時はハイライト色を塗らず、周囲のグレー幕だけを表示する
+      if (state.isImageMaskOnly) {
+        highlightBox.style.display = 'none';
+      } else {
+        highlightBox.style.display = 'block';
+        highlightBox.style.left = `${r.x}px`;
+        highlightBox.style.top = `${r.y}px`;
+        highlightBox.style.width = `${r.w}px`;
+        highlightBox.style.height = `${r.h}px`;
+        highlightBox.style.background = state.highlightColor;
+      }
     }
 
     function applyTransform() {
@@ -821,9 +826,11 @@
 
       stopSpeaking();
 
+      // 図（画像）をタップした場合：色付きハイライトはせず、周囲のグレー幕のみ表示
       const hitImg = state.images.find(img => x >= img.x && x <= img.x + img.w && y >= img.y && y <= img.y + img.h);
       if (hitImg) {
         state.activeLineIndex = -1;
+        state.isImageMaskOnly = true;
         state.activeRect = { ...hitImg };
         updateOverlay();
         return;
@@ -848,6 +855,7 @@
         });
         if (bestIdx !== -1 && bestDist < 60) {
           state.activeLineIndex = bestIdx;
+          state.isImageMaskOnly = false;
           state.activeRect = { ...state.lines[bestIdx] };
           updateOverlay();
           return;
@@ -855,6 +863,7 @@
       }
 
       state.activeLineIndex = -1;
+      state.isImageMaskOnly = false;
       if (state.direction === 'horizontal') {
         const bandH = 34;
         state.activeRect = { x: 0, y: Math.max(0, y - bandH / 2), w: state.pageWidth, h: bandH };
@@ -951,6 +960,7 @@
         if (w > 12 && h > 12) {
           stopSpeaking();
           state.activeLineIndex = -1;
+          state.isImageMaskOnly = false; // 手動ドラッグ選択時は色付きハイライトを表示
           state.activeRect = { x, y, w, h };
           updateOverlay();
         } else if (isTapCandidate) {
@@ -987,8 +997,9 @@
     // --- キーボード操作 ---
     window.addEventListener('keydown', (e) => {
       if (!state.pdfDoc) return;
-      const moveLine = (delta) => {
+      const moveLine = (delta, autoSpeak = false) => {
         stopSpeaking();
+        state.isImageMaskOnly = false;
         if (state.lines.length === 0) {
           if (!state.activeRect) return;
           if (state.direction === 'horizontal') {
@@ -1008,17 +1019,21 @@
         state.activeRect = { ...state.lines[state.activeLineIndex] };
         updateOverlay();
         ensureRectVisible(state.activeRect);
+
+        if (autoSpeak) {
+          speakCurrentHighlight(true);
+        }
       };
 
       if (e.code === 'Space') {
         e.preventDefault();
-        moveLine(e.shiftKey ? -1 : 1);
+        moveLine(e.shiftKey ? -1 : 1, true); // Spaceキーは自動で読み上げ
       } else if (state.direction === 'horizontal') {
-        if (e.key === 'ArrowDown') { e.preventDefault(); moveLine(1); }
-        else if (e.key === 'ArrowUp') { e.preventDefault(); moveLine(-1); }
+        if (e.key === 'ArrowDown') { e.preventDefault(); moveLine(1, false); }
+        else if (e.key === 'ArrowUp') { e.preventDefault(); moveLine(-1, false); }
       } else {
-        if (e.key === 'ArrowLeft') { e.preventDefault(); moveLine(1); }
-        else if (e.key === 'ArrowRight') { e.preventDefault(); moveLine(-1); }
+        if (e.key === 'ArrowLeft') { e.preventDefault(); moveLine(1, false); }
+        else if (e.key === 'ArrowRight') { e.preventDefault(); moveLine(-1, false); }
       }
     });
 
@@ -1051,6 +1066,7 @@
       stopSpeaking();
       state.activeRect = null;
       state.activeLineIndex = -1;
+      state.isImageMaskOnly = false;
       updateOverlay();
     });
 
