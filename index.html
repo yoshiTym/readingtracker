@@ -216,6 +216,39 @@
       text-align: center;
     }
 
+    /* 読み上げ中のみ「読上/停止」ボタンの下に表示する速度調整ポップオーバー */
+    #speed-popover {
+      position: fixed;
+      display: none;
+      align-items: center;
+      gap: 8px;
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 8px 12px;
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18);
+      z-index: 50;
+      font-size: 0.8rem;
+      color: var(--text-main);
+      touch-action: manipulation;
+    }
+
+    #speed-popover.visible {
+      display: flex;
+    }
+
+    #speed-slider {
+      width: 130px;
+      accent-color: var(--primary);
+    }
+
+    #speed-value {
+      min-width: 38px;
+      text-align: right;
+      font-weight: 600;
+      color: var(--primary);
+    }
+
     /* ビューポート（ピンチズーム・パン対象） */
     #viewport {
       position: relative;
@@ -389,8 +422,15 @@
     </div>
 
     <div id="status-bar">
-      タップした行をハイライト ｜ Spaceキーで1行移動＋自動読み上げ ｜ 図をタップすると周囲のみグレー幕 ｜ 「図・範囲」ドラッグで複数行ハイライト
+      タップした行をハイライト ｜ Spaceキーで１行移動＋自動読み上げ ｜ 図をタップすると周囲のみグレー幕 ｜ 「図・範囲」ドラッグで複数行ハイライト
     </div>
+  </div>
+
+  <!-- 読み上げ中のみ表示される速度調整スライドバー -->
+  <div id="speed-popover" aria-label="読み上げ速度">
+    <span>速度</span>
+    <input type="range" id="speed-slider" min="0.5" max="1.8" step="0.05" value="0.95" />
+    <span id="speed-value">0.95×</span>
   </div>
 
   <script>
@@ -413,7 +453,8 @@
       activeLineIndex: -1,
       activeRect: null, // {x, y, w, h}
       isImageMaskOnly: false, // 図の自動検出タップ時はtrue（色付きハイライトなし、周囲のグレー幕のみ）
-      highlightColor: 'rgba(255, 235, 59, 0.30)'
+      highlightColor: 'rgba(255, 235, 59, 0.30)',
+      speechRate: 0.95
     };
 
     const dropScreen = document.getElementById('drop-screen');
@@ -436,6 +477,41 @@
     const pageInfo = document.getElementById('page-info');
     const zoomInfo = document.getElementById('zoom-info');
     const speakLineBtn = document.getElementById('speak-line-btn');
+    const speedPopover = document.getElementById('speed-popover');
+    const speedSlider = document.getElementById('speed-slider');
+    const speedValue = document.getElementById('speed-value');
+
+    // --- 速度調整ポップオーバー ---
+    function showSpeedPopover() {
+      const rect = speakLineBtn.getBoundingClientRect();
+      const popWidth = 220;
+      let left = rect.left + rect.width / 2 - popWidth / 2;
+      left = Math.max(8, Math.min(window.innerWidth - popWidth - 8, left));
+      speedPopover.style.left = `${left}px`;
+      speedPopover.style.top = `${rect.bottom + 8}px`;
+      speedPopover.classList.add('visible');
+    }
+
+    function hideSpeedPopover() {
+      speedPopover.classList.remove('visible');
+    }
+
+    speedSlider.addEventListener('input', (e) => {
+      state.speechRate = parseFloat(e.target.value);
+      speedValue.textContent = `${state.speechRate.toFixed(2)}×`;
+    });
+
+    speedSlider.addEventListener('change', () => {
+      if (window.speechSynthesis && window.speechSynthesis.speaking) {
+        speakCurrentHighlight(true);
+      }
+    });
+
+    window.addEventListener('resize', () => {
+      if (speedPopover.classList.contains('visible')) {
+        showSpeedPopover();
+      }
+    });
 
     // --- テキストを横書き・縦書きの順で行にグループ化 ---
     function groupItemsIntoLines(boxes, direction) {
@@ -501,6 +577,7 @@
       }
       speakLineBtn.textContent = '▶ 読上';
       speakLineBtn.classList.remove('speaking');
+      hideSpeedPopover();
     }
 
     function speakCurrentHighlight(forceStart = false) {
@@ -509,7 +586,6 @@
         return;
       }
 
-      // ボタン押下時に読み上げ中なら停止、Spaceキー等のforceStart時は新しい行を読み上げる
       if (!forceStart && window.speechSynthesis.speaking) {
         stopSpeaking();
         return;
@@ -544,7 +620,7 @@
 
       const utter = new SpeechSynthesisUtterance(text);
       utter.lang = 'ja-JP';
-      utter.rate = 0.95;
+      utter.rate = state.speechRate;
 
       const voices = window.speechSynthesis.getVoices();
       const jaVoice = voices.find(v => v.lang && v.lang.startsWith('ja'));
@@ -553,6 +629,7 @@
       utter.onstart = () => {
         speakLineBtn.textContent = '■ 停止';
         speakLineBtn.classList.add('speaking');
+        showSpeedPopover();
       };
       utter.onend = () => stopSpeaking();
       utter.onerror = () => stopSpeaking();
@@ -755,7 +832,6 @@
       maskRight.style.width = `${Math.max(0, W - (r.x + r.w))}px`;
       maskRight.style.height = `${r.h}px`;
 
-      // 図の自動検出タップ時はハイライト色を塗らず、周囲のグレー幕だけを表示する
       if (state.isImageMaskOnly) {
         highlightBox.style.display = 'none';
       } else {
@@ -826,7 +902,6 @@
 
       stopSpeaking();
 
-      // 図（画像）をタップした場合：色付きハイライトはせず、周囲のグレー幕のみ表示
       const hitImg = state.images.find(img => x >= img.x && x <= img.x + img.w && y >= img.y && y <= img.y + img.h);
       if (hitImg) {
         state.activeLineIndex = -1;
@@ -960,7 +1035,7 @@
         if (w > 12 && h > 12) {
           stopSpeaking();
           state.activeLineIndex = -1;
-          state.isImageMaskOnly = false; // 手動ドラッグ選択時は色付きハイライトを表示
+          state.isImageMaskOnly = false;
           state.activeRect = { x, y, w, h };
           updateOverlay();
         } else if (isTapCandidate) {
@@ -1027,7 +1102,7 @@
 
       if (e.code === 'Space') {
         e.preventDefault();
-        moveLine(e.shiftKey ? -1 : 1, true); // Spaceキーは自動で読み上げ
+        moveLine(e.shiftKey ? -1 : 1, true);
       } else if (state.direction === 'horizontal') {
         if (e.key === 'ArrowDown') { e.preventDefault(); moveLine(1, false); }
         else if (e.key === 'ArrowUp') { e.preventDefault(); moveLine(-1, false); }
